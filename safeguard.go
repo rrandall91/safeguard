@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"sync"
 )
 
 var (
@@ -20,6 +21,13 @@ var (
 
 type Safeguard struct {
 	*Config
+
+	// the AES-GCM cipher is derived from the key once and cached, rather than
+	// being rebuilt on every Encrypt/Decrypt call. cipher.AEAD is safe for
+	// concurrent use, so a single Safeguard can be shared across goroutines.
+	once    sync.Once
+	gcm     cipher.AEAD
+	initErr error
 }
 
 // Returns a new Safeguard.
@@ -27,6 +35,27 @@ func New(c *Config) *Safeguard {
 	return &Safeguard{
 		Config: c,
 	}
+}
+
+// aead lazily builds (and caches) the AES-GCM cipher from the configured key.
+// Validation and key-schedule setup therefore happen at most once per
+// Safeguard, not once per call.
+func (s *Safeguard) aead() (cipher.AEAD, error) {
+	s.once.Do(func() {
+		if s.initErr = s.Config.Validate(); s.initErr != nil {
+			return
+		}
+
+		block, err := aes.NewCipher([]byte(s.Config.EncryptionKey))
+		if err != nil {
+			s.initErr = err
+			return
+		}
+
+		s.gcm, s.initErr = cipher.NewGCM(block)
+	})
+
+	return s.gcm, s.initErr
 }
 
 // Hash returns a SHA256 hash of the given plaintext.
@@ -45,16 +74,7 @@ func (s *Safeguard) Hash(plaintext string) (hash string, err error) {
 
 // Encrypt returns a base64 encoded AES-GCM ciphertext or an error.
 func (s *Safeguard) Encrypt(plaintext string) (ciphertext string, err error) {
-	if err = s.Config.Validate(); err != nil {
-		return
-	}
-
-	block, err := aes.NewCipher([]byte(s.Config.EncryptionKey))
-	if err != nil {
-		return
-	}
-
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := s.aead()
 	if err != nil {
 		return
 	}
@@ -72,16 +92,7 @@ func (s *Safeguard) Encrypt(plaintext string) (ciphertext string, err error) {
 }
 
 func (s *Safeguard) EncryptWithNonce(plaintext string, nonce string) (ciphertext string, err error) {
-	if err = s.Config.Validate(); err != nil {
-		return
-	}
-
-	block, err := aes.NewCipher([]byte(s.Config.EncryptionKey))
-	if err != nil {
-		return
-	}
-
-	gcm, err := cipher.NewGCM(block)
+	gcm, err := s.aead()
 	if err != nil {
 		return
 	}
@@ -121,21 +132,12 @@ func (s *Safeguard) EncryptStringWithNonce(plaintext string, nonce string) (ciph
 
 // Decrypt returns the plaintext of the given base64 encoded AES-GCM ciphertext or an error.
 func (s *Safeguard) Decrypt(ciphertext string) (plaintext string, err error) {
-	if err = s.Config.Validate(); err != nil {
+	gcm, err := s.aead()
+	if err != nil {
 		return
 	}
 
 	ciphertextbyte, err := base64.StdEncoding.DecodeString(ciphertext)
-	if err != nil {
-		return
-	}
-
-	block, err := aes.NewCipher([]byte(s.Config.EncryptionKey))
-	if err != nil {
-		return
-	}
-
-	gcm, err := cipher.NewGCM(block)
 	if err != nil {
 		return
 	}
